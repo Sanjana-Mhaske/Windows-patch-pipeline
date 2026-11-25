@@ -1,0 +1,11 @@
+{
+  "servers": [
+    {
+      "name": "WIN-TEST-001",
+      "instanceId": "i-REPLACE_WITH_YOUR_INSTANCE_ID",
+      "enabled": true,
+      "environment": "test",
+      "group": "pilot"
+    }
+  ]
+}

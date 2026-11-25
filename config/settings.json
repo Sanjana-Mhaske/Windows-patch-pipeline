@@ -1,0 +1,25 @@
+{
+  "region": "ap-south-1",
+  "ssm": {
+    "pollIntervalSeconds": 10,
+    "precheckTimeoutSeconds": 900,
+    "patchTimeoutSeconds": 3600,
+    "postcheckTimeoutSeconds": 900
+  },
+  "precheck": {
+    "driveLetter": "C",
+    "minFreeDiskGB": 10,
+    "ignorePendingFileRename": true,
+    "rebootIfPending": false,
+    "mustBeRunning": ["EventLog", "Winmgmt", "CryptSvc", "AmazonSSMAgent"],
+    "mustNotBeDisabled": ["wuauserv", "BITS", "TrustedInstaller"]
+  },
+  "restart": {
+    "delaySeconds": 30,
+    "waitTimeoutMinutes": 25,
+    "pollIntervalSeconds": 20
+  },
+  "logging": {
+    "remoteLogDir": "C:\\PatchLogs"
+  }
+}

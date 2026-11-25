@@ -1,0 +1,10 @@
+state/*
+logs/*
+reports/*
+!state/.gitkeep
+!logs/.gitkeep
+!reports/.gitkeep
+*.key
+*.pem
+.aws/
+credentials
