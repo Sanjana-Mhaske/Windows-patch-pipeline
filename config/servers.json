@@ -1,8 +1,8 @@
 {
   "servers": [
     {
-      "name": "WIN-TEST-001",
-      "instanceId": "i-REPLACE_WITH_YOUR_INSTANCE_ID",
+      "name": "WIN-TEST-003",
+      "instanceId": "i-005cdaccd0506ba66",
       "enabled": true,
       "environment": "test",
       "group": "pilot"
