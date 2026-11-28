@@ -18,14 +18,22 @@ try {
 
     Write-Log '=== Windows patch pipeline: initialisation ==='
     $settings = Get-PatchSettings
-    $ver = Invoke-Aws @('--version') -NoRegion
-    Write-Log ('AWS CLI: ' + (($ver.Output + ' ' + $ver.Error).Trim()))
-
-    $idRes = Invoke-Aws @('sts', 'get-caller-identity', '--output', 'json')
-    $id = $idRes.Output | ConvertFrom-Json
-    Write-Log "AWS account $($id.Account), identity $($id.Arn), region $($settings.region)"
-    if ($id.Arn -match ':root$') {
-        Write-Log 'Running with ROOT credentials. Protect the keys, enable MFA, and delete the access key when the project ends.' -Level WARN
+    $transport = Get-Transport
+    Write-Log "Transport: $transport"
+    $id = [pscustomobject]@{ Account = 'n/a'; Arn = 'n/a' }
+    if ($transport -eq 'winrm') {
+        $null = Get-WinRMCredential
+        Write-Log "WinRM credentials found (user $($env:WIN_USER))"
+    }
+    else {
+        $ver = Invoke-Aws @('--version') -NoRegion
+        Write-Log ('AWS CLI: ' + (($ver.Output + ' ' + $ver.Error).Trim()))
+        $idRes = Invoke-Aws @('sts', 'get-caller-identity', '--output', 'json')
+        $id = $idRes.Output | ConvertFrom-Json
+        Write-Log "AWS account $($id.Account), identity $($id.Arn), region $($settings.region)"
+        if ($id.Arn -match ':root$') {
+            Write-Log 'Running with ROOT credentials. Protect the keys, enable MFA, and delete the access key when the project ends.' -Level WARN
+        }
     }
 
     $approval = Get-ApprovedPatchConfig
@@ -54,9 +62,12 @@ try {
         if ($wanted -and ($wanted -notcontains $srv.name)) { continue }
         $enabled = $true
         if ($null -ne $srv.enabled) { $enabled = [bool]$srv.enabled }
+        $target = [string]$srv.instanceId
+        if ($transport -eq 'winrm') { $target = [string]$srv.host }
         $state = [pscustomobject]@{
             Server      = [string]$srv.name
-            InstanceId  = [string]$srv.instanceId
+            InstanceId  = $target
+            AwsInstanceId = [string]$srv.instanceId
             Environment = [string]$srv.environment
             Group       = [string]$srv.group
             Enabled     = $enabled
@@ -72,7 +83,7 @@ try {
         }
         Save-ServerState $state
         if (-not $enabled) { Set-ServerFinal $state 'SKIPPED' 'Disabled in config/servers.json (enabled=false)' }
-        else { Write-Log "Target registered ($($srv.instanceId))" -Server $srv.name }
+        else { Write-Log "Target registered ($target)" -Server $srv.name }
     }
 
     $runId = Get-Date -Format 'yyyyMMdd-HHmmss'
@@ -85,6 +96,7 @@ try {
             DryRun      = [bool]$DryRun
             AllowReboot = [bool]$AllowReboot
             Region      = $settings.region
+            Transport   = $transport
             AccountId   = $id.Account
             CallerArn   = $id.Arn
             Approval    = $approval

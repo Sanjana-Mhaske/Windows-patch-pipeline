@@ -153,7 +153,10 @@ function Get-ServerInventory {
     foreach ($s in $inv.servers) {
         if (-not $s.name) { throw 'A server entry in servers.json has no name' }
         if ($s.name -notmatch '^[A-Za-z0-9_.-]+$') { throw "Invalid server name '$($s.name)' (use letters, digits, - _ . only)" }
-        if ($s.instanceId -notmatch '^i-[0-9a-f]{8,17}$') { throw "Server '$($s.name)' has an invalid instanceId '$($s.instanceId)' - replace it with the real EC2 instance id" }
+        if ((Get-Transport) -eq 'winrm') {
+            if (-not $s.host) { throw "Server '$($s.name)' needs a 'host' (public IP or DNS name) in servers.json for WinRM" }
+        }
+        elseif ($s.instanceId -notmatch '^i-[0-9a-f]{8,17}$') { throw "Server '$($s.name)' has an invalid instanceId '$($s.instanceId)' - replace it with the real EC2 instance id" }
         if ($seen.ContainsKey($s.name)) { throw "Duplicate server name '$($s.name)' in servers.json" }
         $seen[$s.name] = $true
         $list += $s
@@ -209,7 +212,7 @@ function Get-RunInfo {
 # ---------------------------------------------------------------------
 # AWS Systems Manager helpers
 # ---------------------------------------------------------------------
-function Test-SsmOnline {
+function Test-SsmOnlineSsm {
     param([Parameter(Mandatory)][string]$InstanceId)
     $r = Invoke-Aws @('ssm', 'describe-instance-information', '--filters', "Key=InstanceIds,Values=$InstanceId", '--output', 'json') -AllowFailure
     if ($r.ExitCode -ne 0) {
@@ -228,7 +231,7 @@ function Test-SsmOnline {
     }
 }
 
-function Invoke-SsmScript {
+function Invoke-SsmScriptSsm {
     <#
       Sends scripts/remote/<ScriptFile> to the instance with AWS-RunPowerShellScript,
       injects $Config (JSON) at the top, waits for completion and returns the result.
@@ -314,6 +317,173 @@ function Invoke-SsmScript {
     finally {
         if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
     }
+}
+
+# ---------------------------------------------------------------------
+# Transport selection: "ssm" (AWS Systems Manager) or "winrm" (PowerShell remoting over HTTPS)
+# The stage scripts always call Test-SsmOnline / Invoke-SsmScript; these dispatch to the
+# selected transport. In WinRM mode the value kept in state.InstanceId is the HOST address.
+# ---------------------------------------------------------------------
+function Get-Transport {
+    $t = (Get-PatchSettings).transport
+    if ([string]::IsNullOrWhiteSpace($t)) { return 'ssm' }
+    return ([string]$t).Trim().ToLower()
+}
+
+function Get-WinRMCredential {
+    if (-not $env:WIN_USER -or -not $env:WIN_PASS) {
+        throw 'WIN_USER / WIN_PASS environment variables are not set (Jenkins credential id: windows-admin)'
+    }
+    $sec = ConvertTo-SecureString $env:WIN_PASS -AsPlainText -Force
+    return (New-Object System.Management.Automation.PSCredential($env:WIN_USER, $sec))
+}
+
+function Get-WinRMParams {
+    param([Parameter(Mandatory)][string]$HostName)
+    $w = (Get-PatchSettings).winrm
+    $port = 5986
+    $ssl = $true
+    $auth = 'Negotiate'
+    if ($w) {
+        if ($w.port) { $port = [int]$w.port }
+        if ($null -ne $w.useSsl) { $ssl = [bool]$w.useSsl }
+        if ($w.authentication) { $auth = [string]$w.authentication }
+    }
+    $opt = New-PSSessionOption -SkipCACheck -SkipCNCheck -SkipRevocationCheck -OpenTimeout 60000 -OperationTimeout 180000
+    $p = @{
+        ComputerName   = $HostName
+        Credential     = (Get-WinRMCredential)
+        Port           = $port
+        Authentication = $auth
+        SessionOption  = $opt
+        ErrorAction    = 'Stop'
+    }
+    if ($ssl) { $p['UseSSL'] = $true }
+    return $p
+}
+
+function Test-WinRMOnline {
+    param([Parameter(Mandatory)][string]$HostName)
+    try {
+        $p = Get-WinRMParams -HostName $HostName
+        $r = Invoke-Command @p -ScriptBlock { (Get-CimInstance -ClassName Win32_OperatingSystem).Caption + ' / ' + $env:COMPUTERNAME }
+        return [pscustomobject]@{ Online = $true; PingStatus = 'Online'; Platform = [string]$r; AgentVersion = 'WinRM' }
+    }
+    catch {
+        return [pscustomobject]@{ Online = $false; PingStatus = ('WinRMError: ' + $_.Exception.Message); Platform = $null; AgentVersion = $null }
+    }
+}
+
+function Invoke-WinRMScript {
+    <#
+      Runs scripts/remote/<ScriptFile> on the server over WinRM. The script is executed by a temporary
+      scheduled task running as SYSTEM (the Windows Update install API refuses to run in a remote session).
+      Output is collected from a file, so long installs do not depend on one long-lived connection.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$InstanceId,
+        [Parameter(Mandatory)][string]$ScriptFile,
+        [object]$Config = @{},
+        [int]$TimeoutSeconds = 600,
+        [string]$Server,
+        [string]$Stage = 'stage'
+    )
+    $settings   = Get-PatchSettings
+    $scriptPath = Get-ProjectPath "scripts/remote/$ScriptFile"
+    if (-not (Test-Path $scriptPath)) { throw "Remote script not found: $scriptPath" }
+
+    $cfgJson    = ConvertTo-Json -InputObject $Config -Depth 8 -Compress
+    $body       = (@(Get-Content -LiteralPath $scriptPath)) -join "`r`n"
+    $scriptText = "`$Config = @'`r`n" + $cfgJson + "`r`n'@ | ConvertFrom-Json`r`n" + $body
+
+    $p  = Get-WinRMParams -HostName $InstanceId
+    $id = [guid]::NewGuid().ToString('N').Substring(0, 12)
+
+    $submit = {
+        param($Id, $ScriptText, $TimeoutSec)
+        $dir = 'C:\PatchLogs\jobs'
+        if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        $job    = Join-Path $dir "$Id.ps1"
+        $runner = Join-Path $dir "$Id.run.ps1"
+        $out    = Join-Path $dir "$Id.out.txt"
+        $done   = Join-Path $dir "$Id.done"
+        Set-Content -LiteralPath $job -Value $ScriptText -Encoding Ascii
+        $r = "& '$job' *> '$out'`r`nSet-Content -LiteralPath '$done' -Value 'done'"
+        Set-Content -LiteralPath $runner -Value $r -Encoding Ascii
+        $a  = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$runner`""
+        $pr = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+        $st = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Seconds $TimeoutSec) -StartWhenAvailable
+        Register-ScheduledTask -TaskName "Patch-$Id" -Action $a -Principal $pr -Settings $st -Force | Out-Null
+        Start-ScheduledTask -TaskName "Patch-$Id"
+    }
+    Invoke-Command @p -ScriptBlock $submit -ArgumentList $id, $scriptText, ($TimeoutSeconds + 60) | Out-Null
+    Write-Log -Message "Remote job $id started over WinRM (stage: $Stage)" -Server $Server
+
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds + 180)
+    $pollSec  = [int]$settings.ssm.pollIntervalSeconds
+    $status   = 'InProgress'
+    $failedPolls = 0
+    Start-Sleep -Seconds 3
+    while ($true) {
+        try {
+            $isDone = Invoke-Command @p -ScriptBlock { param($Id) Test-Path ("C:\PatchLogs\jobs\{0}.done" -f $Id) } -ArgumentList $id
+            $failedPolls = 0
+            if ($isDone) { $status = 'Success'; break }
+        }
+        catch {
+            $failedPolls++
+            if ($failedPolls -ge 30) { $status = 'ConnectionLost'; break }
+        }
+        if ((Get-Date) -gt $deadline) { $status = 'PollTimeout'; break }
+        Start-Sleep -Seconds $pollSec
+    }
+
+    $stdout = ''
+    try {
+        $fetched = Invoke-Command @p -ScriptBlock {
+            param($Id)
+            $out = "C:\PatchLogs\jobs\$Id.out.txt"
+            $text = ''
+            if (Test-Path $out) { $text = Get-Content -LiteralPath $out -Raw }
+            Unregister-ScheduledTask -TaskName "Patch-$Id" -Confirm:$false -ErrorAction SilentlyContinue
+            Get-ChildItem 'C:\PatchLogs\jobs' -Filter "$Id*" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+            return $text
+        } -ArgumentList $id
+        $stdout = [string]($fetched -join "`n")
+    }
+    catch { Write-Log -Message "Could not fetch remote output: $($_.Exception.Message)" -Level WARN -Server $Server }
+
+    $json = $null
+    if ($stdout -match '(?s)###JSON_START###\s*(.*?)\s*###JSON_END###') {
+        try { $json = $Matches[1] | ConvertFrom-Json }
+        catch { Write-Log -Message "Could not parse JSON returned by $ScriptFile : $($_.Exception.Message)" -Level WARN -Server $Server }
+    }
+    if ($Server) {
+        $logDir = Get-ProjectPath "logs/$Server"
+        if (-not (Test-Path $logDir)) { New-Item -ItemType Directory -Path $logDir -Force | Out-Null }
+        $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+        Set-Content -LiteralPath (Join-Path $logDir "$Stage-$stamp.txt") -Value ("Job: $id`r`nStatus: $status`r`n----- OUTPUT -----`r`n$stdout") -Encoding UTF8
+    }
+    return [pscustomobject]@{ CommandId = $id; Status = $status; Success = ($status -eq 'Success'); StdOut = $stdout; StdErr = ''; Json = $json }
+}
+
+function Test-SsmOnline {
+    param([Parameter(Mandatory)][string]$InstanceId)
+    if ((Get-Transport) -eq 'winrm') { return (Test-WinRMOnline -HostName $InstanceId) }
+    return (Test-SsmOnlineSsm @PSBoundParameters)
+}
+
+function Invoke-SsmScript {
+    param(
+        [Parameter(Mandatory)][string]$InstanceId,
+        [Parameter(Mandatory)][string]$ScriptFile,
+        [object]$Config = @{},
+        [int]$TimeoutSeconds = 600,
+        [string]$Server,
+        [string]$Stage = 'stage'
+    )
+    if ((Get-Transport) -eq 'winrm') { return (Invoke-WinRMScript @PSBoundParameters) }
+    return (Invoke-SsmScriptSsm @PSBoundParameters)
 }
 
 function Restart-ManagedServer {

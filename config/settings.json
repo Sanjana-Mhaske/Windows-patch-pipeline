@@ -1,4 +1,10 @@
 {
+  "transport": "winrm",
+  "winrm": {
+    "port": 5986,
+    "useSsl": true,
+    "authentication": "Negotiate"
+  },
   "region": "ap-south-1",
   "ssm": {
     "pollIntervalSeconds": 10,
@@ -11,8 +17,17 @@
     "minFreeDiskGB": 10,
     "ignorePendingFileRename": true,
     "rebootIfPending": false,
-    "mustBeRunning": ["EventLog", "Winmgmt", "CryptSvc", "AmazonSSMAgent"],
-    "mustNotBeDisabled": ["wuauserv", "BITS", "TrustedInstaller"]
+    "mustBeRunning": [
+      "EventLog",
+      "Winmgmt",
+      "CryptSvc",
+      "AmazonSSMAgent"
+    ],
+    "mustNotBeDisabled": [
+      "wuauserv",
+      "BITS",
+      "TrustedInstaller"
+    ]
   },
   "restart": {
     "delaySeconds": 30,

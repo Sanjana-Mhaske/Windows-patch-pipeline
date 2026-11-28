@@ -36,3 +36,10 @@ NO_UPDATE_NEEDED (nothing approved is pending) | DRY_RUN (scan only)
 ## Security notes (root account)
 Root access keys are high risk. Store them only in Jenkins credentials, never in Git, enable MFA on root,
 and delete the access key when the project is finished. Prefer an IAM role/user as soon as you are allowed.
+
+## WinRM mode (used when AWS Systems Manager is blocked by an SCP)
+- config/settings.json: "transport": "winrm" (set "ssm" to go back to Systems Manager)
+- config/servers.json: each server needs "host" (public IP or DNS). Keep it stable with an Elastic IP.
+- Jenkins credential id `windows-admin` (Username with password): Administrator + its password. No AWS keys needed.
+- On the server run scripts/setup/Enable-WinRM-HTTPS.ps1 once; open inbound TCP 5986 in the security group for the Jenkins public IP /32 only.
+- Test first: .\scripts\Test-WinRMSetup.ps1 -HostName <ip>

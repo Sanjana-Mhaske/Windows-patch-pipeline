@@ -1,8 +1,9 @@
 // =====================================================================
 // Windows Server patch pipeline (AWS Systems Manager + Jenkins)
-// Required Jenkins credentials (kind: Secret text):
-//   aws-access-key-id        -> AWS access key id
-//   aws-secret-access-key    -> AWS secret access key
+// Transport: WinRM over HTTPS (config/settings.json -> "transport": "winrm").
+// Required Jenkins credential (kind: Username with password), id: windows-admin
+//   username = Administrator (built-in local admin of the Windows server), password = its password
+// No AWS keys are needed in WinRM mode.
 // Windows Jenkins uses the "powershell" step; Linux Jenkins uses "pwsh" (install PowerShell 7).
 // =====================================================================
 
@@ -10,8 +11,7 @@ def runPs(String cmd, boolean returnStatus = false) {
     def rc = 0
     def full = '$global:LASTEXITCODE = 0; $ErrorActionPreference = "Stop"; ' + cmd + '; exit $LASTEXITCODE'
     withCredentials([
-        string(credentialsId: 'aws-access-key-id', variable: 'AWS_ACCESS_KEY_ID'),
-        string(credentialsId: 'aws-secret-access-key', variable: 'AWS_SECRET_ACCESS_KEY')
+        usernamePassword(credentialsId: 'windows-admin', usernameVariable: 'WIN_USER', passwordVariable: 'WIN_PASS')
     ]) {
         if (isUnix()) {
             rc = pwsh(returnStatus: true, script: full)
