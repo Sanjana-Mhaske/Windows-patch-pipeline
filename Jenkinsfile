@@ -11,7 +11,7 @@ def runPs(String cmd, boolean returnStatus = false) {
     def rc = 0
     def full = '$global:LASTEXITCODE = 0; $ErrorActionPreference = "Stop"; ' + cmd + '; exit $LASTEXITCODE'
     withCredentials([
-        usernamePassword(credentialsId: 'windows-admin', usernameVariable: 'WIN_USER', passwordVariable: 'WIN_PASS')
+        usernamePassword(credentialsId: 'aws-winrm-credentials', usernameVariable: 'WIN_USER', passwordVariable: 'WIN_PASS')
     ]) {
         if (isUnix()) {
             rc = pwsh(returnStatus: true, script: full)
@@ -56,6 +56,41 @@ pipeline {
                 checkout scm
             }
         }
+
+        stage('Test AWS WinRM Connection') {
+    steps {
+        withCredentials([
+            usernamePassword(
+                credentialsId: 'aws-winrm-credentials',
+                usernameVariable: 'WIN_USER',
+                passwordVariable: 'WIN_PASS'
+            )
+        ]) {
+            powershell '''
+                $securePassword = ConvertTo-SecureString `
+                    $env:WIN_PASS -AsPlainText -Force
+
+                $cred = New-Object System.Management.Automation.PSCredential(
+                    $env:WIN_USER,
+                    $securePassword
+                )
+
+                Invoke-Command `
+                    -ComputerName "EC2AMAZ-ANUM3I8" `
+                    -Port 5986 `
+                    -UseSSL `
+                    -Credential $cred `
+                    -ScriptBlock {
+                        Write-Output "AWS Windows Server Connected"
+                        hostname
+                    } `
+                    -ErrorAction Stop
+            '''
+        }
+    }
+}
+
+
 
         stage('Validate and Initialize') {
             steps {
