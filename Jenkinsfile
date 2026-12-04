@@ -114,7 +114,7 @@ stage('Test AWS SSM Connection') {
                     Set-Content -LiteralPath $paramsFile `
                         -Value $parameters -Encoding ASCII
 
-                    $fileUri = 'file:///' + $paramsFile.Replace('\', '/')
+                    $fileUri = ([System.Uri]::new((Resolve-Path -LiteralPath $paramsFile).Path)).AbsoluteUri
 
                     Write-Host "Parameters file: $paramsFile"
 Write-Host "Parameters file URI: $fileUri"
