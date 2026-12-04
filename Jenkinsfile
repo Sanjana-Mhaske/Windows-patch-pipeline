@@ -114,7 +114,7 @@ stage('Test AWS SSM Connection') {
                     Set-Content -LiteralPath $paramsFile `
                         -Value $parameters -Encoding ASCII
 
-                    $fileUri = "file://" + ($paramsFile -replace '\\', '/')
+                    $fileUri = "file:///" + ($paramsFile -replace '\\', '/')
 
                     Write-Host "Sending remote PowerShell test..."
                     $commandId = aws ssm send-command `
