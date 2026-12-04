@@ -11,14 +11,17 @@ def runPs(String cmd, boolean returnStatus = false) {
     def rc = 0
     def full = '$global:LASTEXITCODE = 0; $ErrorActionPreference = "Stop"; ' + cmd + '; exit $LASTEXITCODE'
     withCredentials([
-        usernamePassword(credentialsId: 'aws-winrm-credentials', usernameVariable: 'WIN_USER', passwordVariable: 'WIN_PASS')
-    ]) {
-        if (isUnix()) {
-            rc = pwsh(returnStatus: true, script: full)
-        } else {
-            rc = powershell(returnStatus: true, script: full)
-        }
+    string(credentialsId: 'aws-access-key-id',
+           variable: 'AWS_ACCESS_KEY_ID'),
+    string(credentialsId: 'aws-secret-access-key',
+           variable: 'AWS_SECRET_ACCESS_KEY')
+]) {
+    if (isUnix()) {
+        rc = pwsh(returnStatus: true, script: full)
+    } else {
+        rc = powershell(returnStatus: true, script: full)
     }
+}
     if (!returnStatus && rc != 0) {
         error("PowerShell step failed with exit code ${rc}")
     }
@@ -57,40 +60,73 @@ pipeline {
             }
         }
 
-        stage('Test AWS WinRM Connection') {
+        stage('Test AWS SSM Connection') {
     steps {
         withCredentials([
-            usernamePassword(
-                credentialsId: 'aws-winrm-credentials',
-                usernameVariable: 'WIN_USER',
-                passwordVariable: 'WIN_PASS'
-            )
+            string(credentialsId: 'aws-access-key-id',
+                   variable: 'AWS_ACCESS_KEY_ID'),
+            string(credentialsId: 'aws-secret-access-key',
+                   variable: 'AWS_SECRET_ACCESS_KEY')
         ]) {
             powershell '''
-                $securePassword = ConvertTo-SecureString `
-                    $env:WIN_PASS -AsPlainText -Force
+                $ErrorActionPreference = "Stop"
+                $env:AWS_DEFAULT_REGION = "ap-southeast-2"
 
-                $cred = New-Object System.Management.Automation.PSCredential(
-                    $env:WIN_USER,
-                    $securePassword
-                )
+                $instanceId = "i-005cdaccd0506ba66"
 
-                Invoke-Command `
-                    -ComputerName "EC2AMAZ-ANUM3I8" `
-                    -Port 5986 `
-                    -UseSSL `
-                    -Credential $cred `
-                    -ScriptBlock {
-                        Write-Output "AWS Windows Server Connected"
-                        hostname
-                    } `
-                    -ErrorAction Stop
+                Write-Host "Checking AWS identity..."
+                aws sts get-caller-identity
+                if ($LASTEXITCODE -ne 0) {
+                    throw "AWS authentication failed"
+                }
+
+                Write-Host "Checking SSM instance status..."
+                $status = aws ssm describe-instance-information `
+                    --filters "Key=InstanceIds,Values=$instanceId" `
+                    --query "InstanceInformationList[0].PingStatus" `
+                    --output text
+
+                if ($LASTEXITCODE -ne 0 -or $status -ne "Online") {
+                    throw "EC2 instance is not Online in SSM. Status: $status"
+                }
+
+                Write-Host "SSM instance is Online."
+
+                Write-Host "Sending remote PowerShell test..."
+                $commandId = aws ssm send-command `
+                    --instance-ids $instanceId `
+                    --document-name "AWS-RunPowerShellScript" `
+                    --parameters 'commands=["hostname","Get-Service AmazonSSMAgent"]' `
+                    --query "Command.CommandId" `
+                    --output text
+
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Failed to submit SSM command"
+                }
+
+                aws ssm wait command-executed `
+                    --command-id $commandId `
+                    --instance-id $instanceId
+
+                if ($LASTEXITCODE -ne 0) {
+                    throw "SSM command did not complete successfully"
+                }
+
+                aws ssm get-command-invocation `
+                    --command-id $commandId `
+                    --instance-id $instanceId `
+                    --query "StandardOutputContent" `
+                    --output text
+
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Could not retrieve SSM command output"
+                }
+
+                Write-Host "SSM CONNECTION TEST PASSED"
             '''
         }
     }
 }
-
-
 
         stage('Validate and Initialize') {
             steps {
