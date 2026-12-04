@@ -1,32 +1,40 @@
 // =====================================================================
 // Windows Server patch pipeline (AWS Systems Manager + Jenkins)
-// Transport: WinRM over HTTPS (config/settings.json -> "transport": "winrm").
-// Required Jenkins credential (kind: Username with password), id: windows-admin
-//   username = Administrator (built-in local admin of the Windows server), password = its password
-// No AWS keys are needed in WinRM mode.
-// Windows Jenkins uses the "powershell" step; Linux Jenkins uses "pwsh" (install PowerShell 7).
+// Transport: AWS SSM
+// Region: ap-southeast-2
+// Required Jenkins credentials (kind: Secret text):
+//   aws-access-key-id
+//   aws-secret-access-key
+// No WinRM credentials are required.
 // =====================================================================
 
+
 def runPs(String cmd, boolean returnStatus = false) {
+    def full = '$global:LASTEXITCODE = 0; $ErrorActionPreference = "Stop"; ' +
+               cmd + '; exit $LASTEXITCODE'
+
     def rc = 0
-    def full = '$global:LASTEXITCODE = 0; $ErrorActionPreference = "Stop"; ' + cmd + '; exit $LASTEXITCODE'
+
     withCredentials([
-    string(credentialsId: 'aws-access-key-id',
-           variable: 'AWS_ACCESS_KEY_ID'),
-    string(credentialsId: 'aws-secret-access-key',
-           variable: 'AWS_SECRET_ACCESS_KEY')
-]) {
-    if (isUnix()) {
-        rc = pwsh(returnStatus: true, script: full)
-    } else {
-        rc = powershell(returnStatus: true, script: full)
+        string(credentialsId: 'aws-access-key-id',
+               variable: 'AWS_ACCESS_KEY_ID'),
+        string(credentialsId: 'aws-secret-access-key',
+               variable: 'AWS_SECRET_ACCESS_KEY')
+    ]) {
+        if (isUnix()) {
+            rc = pwsh(returnStatus: true, script: full)
+        } else {
+            rc = powershell(returnStatus: true, script: full)
+        }
     }
-}
+
     if (!returnStatus && rc != 0) {
         error("PowerShell step failed with exit code ${rc}")
     }
+
     return rc
 }
+
 
 def flag(boolean value, String name) {
     return value ? " -${name}" : ''
@@ -60,7 +68,8 @@ pipeline {
             }
         }
 
-        stage('Test AWS SSM Connection') {
+        
+stage('Test AWS SSM Connection') {
     steps {
         withCredentials([
             string(credentialsId: 'aws-access-key-id',
@@ -71,58 +80,85 @@ pipeline {
             powershell '''
                 $ErrorActionPreference = "Stop"
                 $env:AWS_DEFAULT_REGION = "ap-southeast-2"
+                $env:AWS_PAGER = ""
 
                 $instanceId = "i-005cdaccd0506ba66"
+                $paramsFile = Join-Path $env:TEMP "ssm-test-parameters.json"
 
-                Write-Host "Checking AWS identity..."
-                aws sts get-caller-identity
-                if ($LASTEXITCODE -ne 0) {
-                    throw "AWS authentication failed"
+                try {
+                    Write-Host "Checking AWS identity..."
+                    aws sts get-caller-identity
+                    if ($LASTEXITCODE -ne 0) {
+                        throw "AWS authentication failed."
+                    }
+
+                    Write-Host "Checking SSM instance status..."
+                    $status = aws ssm describe-instance-information `
+                        --filters "Key=InstanceIds,Values=$instanceId" `
+                        --query "InstanceInformationList[0].PingStatus" `
+                        --output text
+
+                    if ($LASTEXITCODE -ne 0 -or $status.Trim() -ne "Online") {
+                        throw "EC2 instance is not Online in SSM. Status: $status"
+                    }
+
+                    Write-Host "SSM instance is Online."
+
+                    $parameters = @{
+                        commands = @(
+                            "hostname",
+                            "Get-Service AmazonSSMAgent | Select-Object Name,Status"
+                        )
+                    } | ConvertTo-Json -Compress
+
+                    Set-Content -LiteralPath $paramsFile `
+                        -Value $parameters -Encoding ASCII
+
+                    $fileUri = "file://" + ($paramsFile -replace '\\', '/')
+
+                    Write-Host "Sending remote PowerShell test..."
+                    $commandId = aws ssm send-command `
+                        --instance-ids $instanceId `
+                        --document-name "AWS-RunPowerShellScript" `
+                        --parameters $fileUri `
+                        --query "Command.CommandId" `
+                        --output text
+
+                    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($commandId)) {
+                        throw "Failed to submit SSM command."
+                    }
+
+                    aws ssm wait command-executed `
+                        --command-id $commandId `
+                        --instance-id $instanceId
+
+                    if ($LASTEXITCODE -ne 0) {
+                        throw "SSM command did not complete successfully. Command ID: $commandId"
+                    }
+
+                    $result = aws ssm get-command-invocation `
+                        --command-id $commandId `
+                        --instance-id $instanceId `
+                        --output json
+
+                    if ($LASTEXITCODE -ne 0) {
+                        throw "Could not retrieve SSM command result."
+                    }
+
+                    $invocation = $result | ConvertFrom-Json
+                    Write-Host $invocation.StandardOutputContent
+
+                    if ($invocation.Status -ne "Success") {
+                        throw "Remote SSM test failed. Status: $($invocation.Status). Error: $($invocation.StandardErrorContent)"
+                    }
+
+                    Write-Host "SSM CONNECTION TEST PASSED"
                 }
-
-                Write-Host "Checking SSM instance status..."
-                $status = aws ssm describe-instance-information `
-                    --filters "Key=InstanceIds,Values=$instanceId" `
-                    --query "InstanceInformationList[0].PingStatus" `
-                    --output text
-
-                if ($LASTEXITCODE -ne 0 -or $status -ne "Online") {
-                    throw "EC2 instance is not Online in SSM. Status: $status"
+                finally {
+                    if (Test-Path $paramsFile) {
+                        Remove-Item $paramsFile -Force
+                    }
                 }
-
-                Write-Host "SSM instance is Online."
-
-                Write-Host "Sending remote PowerShell test..."
-                $commandId = aws ssm send-command `
-                    --instance-ids $instanceId `
-                    --document-name "AWS-RunPowerShellScript" `
-                    --parameters 'commands=["hostname","Get-Service AmazonSSMAgent"]' `
-                    --query "Command.CommandId" `
-                    --output text
-
-                if ($LASTEXITCODE -ne 0) {
-                    throw "Failed to submit SSM command"
-                }
-
-                aws ssm wait command-executed `
-                    --command-id $commandId `
-                    --instance-id $instanceId
-
-                if ($LASTEXITCODE -ne 0) {
-                    throw "SSM command did not complete successfully"
-                }
-
-                aws ssm get-command-invocation `
-                    --command-id $commandId `
-                    --instance-id $instanceId `
-                    --query "StandardOutputContent" `
-                    --output text
-
-                if ($LASTEXITCODE -ne 0) {
-                    throw "Could not retrieve SSM command output"
-                }
-
-                Write-Host "SSM CONNECTION TEST PASSED"
             '''
         }
     }
