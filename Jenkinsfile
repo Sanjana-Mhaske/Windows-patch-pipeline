@@ -114,20 +114,20 @@ stage('Test AWS SSM Connection') {
                     Set-Content -LiteralPath $paramsFile `
                         -Value $parameters -Encoding ASCII
 
-                    $fileUri = "file://" + $paramsFile.Replace('\','/')
+                   
 
 
                     Write-Host "Sending remote PowerShell test..."
                     $commandId = aws ssm send-command `
-                        --instance-ids $instanceId `
-                        --document-name "AWS-RunPowerShellScript" `
-                        --parameters $fileUri `
-                        --query "Command.CommandId" `
-                        --output text
+    --instance-ids $instanceId `
+    --document-name "AWS-RunPowerShellScript" `
+    --parameters "file://$paramsFile" `
+    --query "Command.CommandId" `
+    --output text
 
-                    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($commandId)) {
-                        throw "Failed to submit SSM command."
-                    }
+if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($commandId)) {
+    throw "Failed to submit SSM command."
+}
 
                     aws ssm wait command-executed `
                         --command-id $commandId `
