@@ -249,10 +249,32 @@ function Invoke-SsmScriptSsm {
     $scriptPath = Get-ProjectPath "scripts/remote/$ScriptFile"
     if (-not (Test-Path $scriptPath)) { throw "Remote script not found: $scriptPath" }
 
-    $cfgJson = ConvertTo-Json -InputObject $Config -Depth 8 -Compress
-    $lines   = @('$Config = @''', $cfgJson, '''@ | ConvertFrom-Json') + @(Get-Content -LiteralPath $scriptPath)
+   if ([string]::IsNullOrWhiteSpace($remoteScript)) {
+    throw "Remote script is empty: $scriptPath"
+}
 
-    $params = [ordered]@{ commands = @($lines); executionTimeout = @([string]$TimeoutSeconds) }
+# Build the complete PowerShell script
+$fullScript = @"
+`$Config = @'
+$cfgJson
+'@ | ConvertFrom-Json
+
+$remoteScript
+"@
+
+# Ensure AWS receives only strings
+$commands = [string[]]@($fullScript)
+
+$params = [ordered]@{
+    commands = $commands
+    executionTimeout = @([string]$TimeoutSeconds)
+}
+if ($commands.Count -eq 0 -or $commands[0] -isnot [string]) {
+    throw "Invalid SSM commands: expected a non-empty string array."
+}
+
+Write-Log -Message "SSM command payload validated. Commands: $($commands.Count)" -Server $Server
+
     $tmp = Join-Path ([IO.Path]::GetTempPath()) ("ssm-{0}.json" -f [guid]::NewGuid().ToString('N'))
     try {
         ConvertTo-Json -InputObject $params -Depth 5 | Set-Content -LiteralPath $tmp -Encoding Ascii
