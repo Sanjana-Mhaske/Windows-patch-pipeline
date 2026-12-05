@@ -231,11 +231,11 @@ function Test-SsmOnlineSsm {
     }
 }
 
+
 function Invoke-SsmScriptSsm {
     <#
-      Sends scripts/remote/<ScriptFile> to the instance with AWS-RunPowerShellScript,
-      injects $Config (JSON) at the top, waits for completion and returns the result.
-      The remote script prints its result as JSON between ###JSON_START### / ###JSON_END###.
+      Sends a remote PowerShell script through AWS SSM.
+      Injects Config JSON and returns the remote execution result.
     #>
     param(
         [Parameter(Mandatory)][string]$InstanceId,
@@ -245,85 +245,147 @@ function Invoke-SsmScriptSsm {
         [string]$Server,
         [string]$Stage = 'stage'
     )
-    $settings   = Get-PatchSettings
+
+    $settings = Get-PatchSettings
     $scriptPath = Get-ProjectPath "scripts/remote/$ScriptFile"
-    if (-not (Test-Path $scriptPath)) { throw "Remote script not found: $scriptPath" }
 
-   if ([string]::IsNullOrWhiteSpace($remoteScript)) {
-    throw "Remote script is empty: $scriptPath"
-}
+    if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) {
+        throw "Remote script not found: $scriptPath"
+    }
 
-# Build the complete PowerShell script
-$fullScript = @"
-`$Config = @'
-$cfgJson
-'@ | ConvertFrom-Json
+    # Read the actual remote script
+    $remoteScript = [System.IO.File]::ReadAllText($scriptPath)
 
-$remoteScript
-"@
+    Write-Log -Message "Remote script loaded: $ScriptFile; Length=$($remoteScript.Length)" -Server $Server
 
-# Ensure AWS receives only strings
-$commands = [string[]]@($fullScript)
+    if ([string]::IsNullOrWhiteSpace($remoteScript)) {
+        throw "Remote script is empty: $scriptPath"
+    }
 
-$params = [ordered]@{
-    commands = $commands
-    executionTimeout = @([string]$TimeoutSeconds)
-}
-if ($commands.Count -eq 0 -or $commands[0] -isnot [string]) {
-    throw "Invalid SSM commands: expected a non-empty string array."
-}
+    # Convert configuration to JSON
+    $cfgJson = ConvertTo-Json -InputObject $Config -Depth 8 -Compress
 
-Write-Log -Message "SSM command payload validated. Commands: $($commands.Count)" -Server $Server
+    # Inject Config at the beginning of the remote script
+    $configBlock = '$Config = @''' +
+        [Environment]::NewLine +
+        $cfgJson +
+        [Environment]::NewLine +
+        "'@ | ConvertFrom-Json"
 
-    $tmp = Join-Path ([IO.Path]::GetTempPath()) ("ssm-{0}.json" -f [guid]::NewGuid().ToString('N'))
+    $fullScript = $configBlock +
+        [Environment]::NewLine +
+        $remoteScript
+
+    # AWS SSM commands must contain strings
+    [string[]]$commands = @($fullScript)
+
+    $params = [ordered]@{
+        commands = $commands
+        executionTimeout = @([string]$TimeoutSeconds)
+    }
+
+    # Validate the serialized payload
+    $payloadJson = ConvertTo-Json -InputObject $params -Depth 10
+    $payloadCheck = $payloadJson | ConvertFrom-Json
+
+    if (-not $payloadCheck.commands -or
+        $payloadCheck.commands[0] -isnot [string]) {
+        throw "Invalid SSM payload: commands must be strings."
+    }
+
+    Write-Log -Message "SSM payload validated. Command count: $($commands.Count)" -Server $Server
+
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) (
+        "ssm-{0}.json" -f [guid]::NewGuid().ToString('N')
+    )
+
     try {
-        ConvertTo-Json -InputObject $params -Depth 5 | Set-Content -LiteralPath $tmp -Encoding Ascii
-        $fileArg = 'file://' + ($tmp -replace '\\', '/')
+        Set-Content -LiteralPath $tmp -Value $payloadJson -Encoding Ascii
 
-        $send = Invoke-Aws @('ssm', 'send-command',
+        # Use the same Windows file URI format as the successful SSM test
+        $fileArg = "file://$tmp"
+
+        $send = Invoke-Aws @(
+            'ssm', 'send-command',
             '--instance-ids', $InstanceId,
             '--document-name', 'AWS-RunPowerShellScript',
             '--comment', "Jenkins-patch-$Stage",
             '--parameters', $fileArg,
             '--timeout-seconds', '90',
             '--query', 'Command.CommandId',
-            '--output', 'text')
+            '--output', 'text'
+        )
+
         $cmdId = $send.Output.Trim()
+
+        if ([string]::IsNullOrWhiteSpace($cmdId)) {
+            throw "SSM did not return a CommandId."
+        }
+
         Write-Log -Message "SSM command $cmdId sent (stage: $Stage)" -Server $Server
 
         $deadline = (Get-Date).AddSeconds($TimeoutSeconds + 180)
-        $poll     = [int]$settings.ssm.pollIntervalSeconds
-        $inv      = $null
-        $status   = 'Pending'
+        $poll = [int]$settings.ssm.pollIntervalSeconds
+        $inv = $null
+        $status = 'Pending'
+
         Start-Sleep -Seconds 3
+
         while ($true) {
-            $g = Invoke-Aws @('ssm', 'get-command-invocation', '--command-id', $cmdId, '--instance-id', $InstanceId, '--output', 'json') -AllowFailure
+            $g = Invoke-Aws @(
+                'ssm', 'get-command-invocation',
+                '--command-id', $cmdId,
+                '--instance-id', $InstanceId,
+                '--output', 'json'
+            ) -AllowFailure
+
             if ($g.ExitCode -eq 0 -and $g.Output) {
-                $inv    = $g.Output | ConvertFrom-Json
+                $inv = $g.Output | ConvertFrom-Json
                 $status = [string]$inv.Status
             }
-            if ($status -notin @('Pending', 'InProgress', 'Delayed', 'Cancelling')) { break }
-            if ((Get-Date) -gt $deadline) { $status = 'PollTimeout'; break }
+
+            if ($status -notin @('Pending', 'InProgress', 'Delayed', 'Cancelling')) {
+                break
+            }
+
+            if ((Get-Date) -gt $deadline) {
+                $status = 'PollTimeout'
+                break
+            }
+
             Start-Sleep -Seconds $poll
         }
 
         $stdout = ''
         $stderr = ''
+
         if ($inv) {
             $stdout = [string]$inv.StandardOutputContent
             $stderr = [string]$inv.StandardErrorContent
         }
+
         $json = $null
+
         if ($stdout -match '(?s)###JSON_START###\s*(.*?)\s*###JSON_END###') {
-            try { $json = $Matches[1] | ConvertFrom-Json }
-            catch { Write-Log -Message "Could not parse JSON returned by $ScriptFile : $($_.Exception.Message)" -Level WARN -Server $Server }
+            try {
+                $json = $Matches[1] | ConvertFrom-Json
+            }
+            catch {
+                Write-Log -Message "Could not parse JSON returned by $ScriptFile : $($_.Exception.Message)" -Level WARN -Server $Server
+            }
         }
 
         if ($Server) {
             $logDir = Get-ProjectPath "logs/$Server"
-            if (-not (Test-Path $logDir)) { New-Item -ItemType Directory -Path $logDir -Force | Out-Null }
+
+            if (-not (Test-Path $logDir)) {
+                New-Item -ItemType Directory -Path $logDir -Force | Out-Null
+            }
+
             $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-            $body  = "CommandId: $cmdId`r`nStatus: $status`r`n----- STDOUT -----`r`n$stdout`r`n----- STDERR -----`r`n$stderr`r`n"
+
+            $body = "CommandId: $cmdId`r`nStatus: $status`r`n----- STDOUT -----`r`n$stdout`r`n----- STDERR -----`r`n$stderr`r`n"
+
             Set-Content -LiteralPath (Join-Path $logDir "$Stage-$stamp.txt") -Value $body -Encoding UTF8
         }
 
@@ -337,9 +399,12 @@ Write-Log -Message "SSM command payload validated. Commands: $($commands.Count)"
         }
     }
     finally {
-        if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+        if (Test-Path -LiteralPath $tmp) {
+            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        }
     }
 }
+
 
 # ---------------------------------------------------------------------
 # Transport selection: "ssm" (AWS Systems Manager) or "winrm" (PowerShell remoting over HTTPS)
