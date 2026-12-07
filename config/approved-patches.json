@@ -3,7 +3,7 @@
   "approvedBy": "your.name@example.com",
   "approvedOn": "2026-11-24",
   "validUntil": "2026-12-31",
-  "approvedKBs": [KB5131090],
+  "approvedKBs": "KB5131090",
   "blockedKBs": [],
   "notes": "Only KBs listed in approvedKBs are installed. Run the pipeline with DRY_RUN=true first, read reports/patch-details.csv for the available KBs, copy the ones you approve into approvedKBs, commit through a pull request, then run with DRY_RUN=false. blockedKBs always wins over approvedKBs."
 }
