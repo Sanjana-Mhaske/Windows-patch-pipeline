@@ -2,7 +2,7 @@
   "servers": [
     {
       "name": "WIN-TEST-003",
-      "host": "3.27.58.91",
+      "host": "15.134.233.164",
       "instanceId": "i-005cdaccd0506ba66",
       "enabled": true,
       "environment": "test",
