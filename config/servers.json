@@ -7,6 +7,14 @@
       "enabled": true,
       "environment": "test",
       "group": "pilot"
+    },
+    {
+      "name": "WIN-TEST-004",
+      "host": "16.178.238.214",
+      "instanceId": "i-0be549e0daf5853b9",
+      "enabled": true,
+      "environment": "test",
+      "group": "pilot"
     }
   ]
 }
