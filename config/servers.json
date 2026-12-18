@@ -1,14 +1,6 @@
 {
   "servers": [
     {
-      "name": "WIN-TEST-003",
-      "host": "16.178.230.3",
-      "instanceId": "i-005cdaccd0506ba66",
-      "enabled": true,
-      "environment": "test",
-      "group": "pilot"
-    },
-    {
       "name": "WIN-TEST-004",
       "host": "3.26.229.29",
       "instanceId": "i-0be549e0daf5853b9",
