@@ -10,7 +10,7 @@
     },
     {
       "name": "WIN-TEST-004",
-      "host": "16.178.238.214",
+      "host": "3.26.229.29",
       "instanceId": "i-0be549e0daf5853b9",
       "enabled": true,
       "environment": "test",
