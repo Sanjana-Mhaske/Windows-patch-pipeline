@@ -82,7 +82,7 @@ stage('Test AWS SSM Connection') {
                 $env:AWS_DEFAULT_REGION = "ap-southeast-2"
                 $env:AWS_PAGER = ""
 
-                $instanceId = "i-005cdaccd0506ba66"
+                $instanceId = "i-0be549e0daf5853b9"
                 $paramsFile = Join-Path $env:TEMP "ssm-test-parameters.json"
 
                 try {
